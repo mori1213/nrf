@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"errors"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -36,6 +37,8 @@ func (p *Processor) HandleAccessTokenRequest(c *gin.Context, accessTokenReq mode
 	// Param of AccessTokenRsp
 	logger.AccTokenLog.Debugln("Handle AccessTokenRequest")
 
+	c.Header("Cache-Control", "no-store")
+	c.Header("Pragma", "no-cache")
 	response, errResponse := p.AccessTokenProcedure(accessTokenReq, c.Request.TLS)
 	if errResponse != nil {
 		c.Set(sbi.IN_PB_DETAILS_CTX_STR, errResponse.Error)
@@ -307,39 +310,35 @@ func (p *Processor) AccessTokenScopeCheck(
 	} else {
 		filter = bson.M{"nfType": reqTargetNfType}
 	}
-	producerNfInfo, err := mongoapi.RestfulAPIGetOne(collName, filter)
+	producers, err := mongoapi.RestfulAPIGetMany(collName, filter)
 	if err != nil {
-		logger.AccTokenLog.Errorln("mongoapi.RestfulApiGetOne error: " + err.Error())
-		return &models.Nrf_AccTok_AccessTokenErr{
-			Error: "invalid_client",
-		}
-	}
-
-	if len(producerNfInfo) == 0 {
-		logger.AccTokenLog.Errorln("no producerNfInfor for targetNfType " + reqTargetNfType)
-		return &models.Nrf_AccTok_AccessTokenErr{
-			Error: "invalid_client",
-		}
-	}
-
-	nfProfile = models.Nrf_NFMgmt_NFProfile{}
-	err = mapstruct.Decode(producerNfInfo, &nfProfile)
-	if err != nil {
-		logger.AccTokenLog.Errorln("Certificate verify error: " + err.Error())
-		return &models.Nrf_AccTok_AccessTokenErr{
-			Error: "invalid_client",
-		}
-	}
-	producerNfType := string(nfProfile.NfType)
-	if reqTargetNfType != "" && producerNfType != reqTargetNfType {
+		logger.AccTokenLog.Errorln("mongoapi.RestfulAPIGetMany error:", err)
 		return &models.Nrf_AccTok_AccessTokenErr{Error: "invalid_client"}
 	}
-	if rejectedScope, ok := firstRejectedServiceScope(
-		nfProfile.NfServices,
-		models.Nrf_NFMgmt_NFType(reqNfType),
-		req.Scope,
-	); ok {
-		logger.AccTokenLog.Errorln("Certificate verify error: Request out of scope (" + rejectedScope + ")")
+	if len(producers) == 0 {
+		logger.AccTokenLog.Errorln("No producer for target", tokenAudience(req))
+		return &models.Nrf_AccTok_AccessTokenErr{Error: "invalid_client"}
+	}
+
+	// A type audience reaches every instance. No provider of a requested
+	// service may deny it, and one producer must cover the entire request
+	// so that we never combine grants from different producers.
+	scopes := strings.Fields(req.Scope)
+	covered, denied := false, false
+	for _, producer := range producers {
+		var profile models.Nrf_NFMgmt_NFProfile
+		if err := mapstruct.Decode(producer, &profile); err != nil {
+			logger.AccTokenLog.Errorln("Decode producer profile error:", err)
+			return &models.Nrf_AccTok_AccessTokenErr{Error: "invalid_client"}
+		}
+		if reqTargetNfType != "" && string(profile.NfType) != reqTargetNfType {
+			return &models.Nrf_AccTok_AccessTokenErr{Error: "invalid_client"}
+		}
+		complete, rejected := producerServiceScope(&profile, nfProfile.NfType, scopes)
+		covered = covered || complete
+		denied = denied || rejected
+	}
+	if !covered || denied {
 		return &models.Nrf_AccTok_AccessTokenErr{Error: "invalid_scope"}
 	}
 	return nil
@@ -375,34 +374,32 @@ func verifiedClientCertificate(state *tls.ConnectionState, instanceID string) (*
 	return cert, nil
 }
 
-func firstRejectedServiceScope(
-	nfServices []models.Nrf_NFMgmt_NFService,
+func producerServiceScope(
+	profile *models.Nrf_NFMgmt_NFProfile,
 	requesterNfType models.Nrf_NFMgmt_NFType,
-	requestedScopes string,
-) (string, bool) {
-	for _, requestedScope := range strings.Fields(requestedScopes) {
-		allowed := false
-		for _, nfService := range nfServices {
-			if string(nfService.ServiceName) != requestedScope {
+	requestedScopes []string,
+) (complete, denied bool) {
+	complete = true
+	for _, scope := range requestedScopes {
+		found := false
+		for _, service := range profile.NfServices {
+			if string(service.ServiceName) != scope {
 				continue
 			}
-
-			// A known service with no allowlist is intentionally unrestricted.
-			if len(nfService.AllowedNfTypes) == 0 {
-				allowed = true
-			} else {
-				for _, nfType := range nfService.AllowedNfTypes {
-					if nfType == requesterNfType {
-						allowed = true
-						break
-					}
-				}
+			found = true
+			// TS 29.510 Table 6.1.6.2.3-1, note 5: service restrictions
+			// take precedence over the corresponding profile restrictions.
+			allowed := service.AllowedNfTypes
+			if len(allowed) == 0 {
+				allowed = profile.AllowedNfTypes
 			}
-			break
+			if len(allowed) != 0 && !slices.Contains(allowed, requesterNfType) {
+				return false, true
+			}
 		}
-		if !allowed {
-			return requestedScope, true
+		if !found {
+			complete = false
 		}
 	}
-	return "", false
+	return complete, false
 }

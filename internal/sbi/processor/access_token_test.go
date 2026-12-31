@@ -262,3 +262,114 @@ func TestAccessTokenRequesterIdentity(t *testing.T) {
 		})
 	}
 }
+
+func TestAccessTokenProducerScope(t *testing.T) {
+	const (
+		issuer   = "85eb217f-b989-4039-b445-ee5d77dc4ff2"
+		consumer = "1c4e0707-4f7d-4c20-9b7a-27ea3777cbbb"
+		a        = "8203c57d-1b64-4124-8953-d480614f9b8e"
+		b        = "f832650e-6fc5-4a35-a8ba-20d7f02943a2"
+		sdm      = "nudm-sdm"
+		both     = "nudm-sdm nudm-uecm"
+	)
+	mt := setupSingleSourceMock(t)
+	factory.NrfConfig.Configuration.Sbi.Scheme = "https"
+	saved := *nrf_context.GetSelf()
+	t.Cleanup(func() { *nrf_context.GetSelf() = saved })
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	*nrf_context.GetSelf() = nrf_context.NRFContext{
+		NrfNfProfile: models.Nrf_NFMgmt_NFProfile{NfInstanceId: issuer}, NrfPrivKey: key,
+	}
+	cert := &x509.Certificate{
+		DNSNames: []string{"AMF"}, URIs: []*url.URL{{Scheme: "urn", Opaque: "uuid:" + consumer}},
+	}
+
+	producer := func(id string, services ...bson.M) bson.D {
+		return append(testProfile(id, "UDM", "REGISTERED"), bson.E{Key: "nfServices", Value: services})
+	}
+	allow := bson.M{"serviceName": sdm, "allowedNfTypes": bson.A{"AMF"}}
+	deny := bson.M{"serviceName": sdm, "allowedNfTypes": bson.A{"SMF"}}
+	uecm := bson.M{"serviceName": "nudm-uecm"}
+	permitted, restricted := producer(a, allow), producer(b, deny)
+	profileLimit := bson.E{Key: "allowedNfTypes", Value: bson.A{"SMF"}}
+	batch := func(records ...bson.D) []bson.D { return []bson.D{profileBatch(records...)} }
+	for _, tc := range []struct {
+		name, target, scope string
+		responses           []bson.D
+		wantError           string
+	}{
+		{"allow first", "", sdm, batch(permitted, restricted), "invalid_scope"},
+		{"deny first", "", sdm, batch(restricted, permitted), "invalid_scope"},
+		{"all allow", "", both, batch(producer(a, allow, uecm), producer(b, uecm, allow)), ""},
+		{"split scopes", "", both, batch(permitted, producer(b, uecm)), "invalid_scope"},
+		{"partial provider", "", both, batch(permitted, producer(b, allow, uecm)), ""},
+		{"partial provider denies", "", both, batch(producer(a, uecm, allow), restricted), "invalid_scope"},
+		{"same name conflict", "", sdm, batch(producer(a, allow, deny)), "invalid_scope"},
+		{
+			"inherit profile", "", sdm,
+			batch(append(producer(a, bson.M{"serviceName": sdm}), profileLimit)), "invalid_scope",
+		},
+		{"specific allowed", a, sdm, batch(append(permitted, profileLimit)), ""},
+		{"specific denied", b, sdm, batch(restricted), "invalid_scope"},
+		{"no producer", "", sdm, batch(), "invalid_client"},
+		{
+			"incomplete cursor", "", sdm, []bson.D{
+				mtest.CreateCursorResponse(1, listTestDB+".NfProfile", mtest.FirstBatch, permitted),
+				mtest.CreateCommandErrorResponse(mtest.CommandError{Code: 43, Message: "cursor not found"}),
+				mtest.CreateSuccessResponse(), // killCursors after the failed getMore
+			}, "invalid_client",
+		},
+		{"missing scope", "", "", nil, "invalid_request"},
+	} {
+		mt.Run(tc.name, func(mt *mtest.T) {
+			mongoapi.Client = mt.Client
+			mt.AddMockResponses(profileBatch(testProfile(consumer, "AMF", "REGISTERED")))
+			mt.AddMockResponses(tc.responses...)
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/oauth2/token", nil)
+			c.Request.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{cert}}}
+			(&Processor{}).HandleAccessTokenRequest(c, models.Nrf_AccTok_AccessTokenReq{
+				Grant_type: "client_credentials", NfInstanceId: consumer, NfType: "AMF",
+				TargetNfType: "UDM", TargetNfInstanceId: tc.target, Scope: tc.scope,
+			})
+			audience, field := "UDM", "nfType"
+			if tc.target != "" {
+				audience, field = tc.target, "nfInstanceId"
+			}
+			if tc.wantError != "" {
+				require.Equal(mt, http.StatusBadRequest, recorder.Code)
+				require.JSONEq(mt, `{"error":"`+tc.wantError+`"}`, recorder.Body.String())
+			} else {
+				require.Equal(mt, http.StatusOK, recorder.Code, recorder.Body.String())
+				var response models.Nrf_AccTok_AccessTokenRsp
+				require.NoError(mt, json.Unmarshal(recorder.Body.Bytes(), &response))
+				require.Equal(mt, "Bearer", response.Token_type)
+				require.Equal(mt, tc.scope, response.Scope)
+				claims := jwt.MapClaims{}
+				_, err := jwt.ParseWithClaims(response.Access_token, claims, func(*jwt.Token) (any, error) {
+					return &key.PublicKey, nil
+				}, jwt.WithIssuer(issuer), jwt.WithSubject(consumer), jwt.WithExpirationRequired(),
+					jwt.WithValidMethods([]string{"RS512"}))
+				require.NoError(mt, err)
+				aud, err := claims.GetAudience()
+				require.NoError(mt, err)
+				require.Equal(mt, jwt.ClaimStrings{audience}, aud)
+				require.Equal(mt, tc.scope, claims["scope"])
+			}
+			events := mt.GetAllStartedEvents()
+			if tc.scope == "" {
+				require.Empty(mt, events)
+			} else {
+				require.Len(mt, events, 1+len(tc.responses))
+				require.Equal(mt, audience, events[1].Command.Lookup("filter", field).StringValue())
+				if tc.target == "" {
+					require.Zero(mt, events[1].Command.Lookup("limit").Type)
+				}
+			}
+			require.Equal(mt, "no-store", recorder.Header().Get("Cache-Control"))
+			require.Equal(mt, "no-cache", recorder.Header().Get("Pragma"))
+		})
+	}
+}
